@@ -1,0 +1,255 @@
+name: build-golfbattle-plus
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: brew install cmake
+
+      - name: Build Dobby (iOS arm64)
+        run: |
+          set -e
+          git clone --depth 1 --recursive https://github.com/jmpews/Dobby.git /tmp/Dobby
+          cd /tmp/Dobby
+          mkdir -p build-ios && cd build-ios
+          cmake .. \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release
+          make -j$(sysctl -n hw.ncpu)
+          mkdir -p "$GITHUB_WORKSPACE/vendor"
+          find . -name "libdobby.a" -exec cp {} "$GITHUB_WORKSPACE/vendor/" \;
+          find /tmp/Dobby -name "dobby.h" -exec cp {} "$GITHUB_WORKSPACE/vendor/" \;
+
+      - name: Write main.mm
+        run: |
+          cat > main.mm <<'MAINMM'
+          // language: Objective-C++ / C++, file: main.mm
+          // target: iOS 15+, arm64
+          // goal: UIApplication Interceptor (Physical Button Force)
+
+          #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+
+          static NSString *g_logPath = nil;
+          static void SetupLogFile() {
+              NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+              g_logPath = [[paths objectAtIndex:0] stringByAppendingPathComponent:@"Lunar_Log.txt"];
+              [[NSFileManager defaultManager] removeItemAtPath:g_logPath error:nil];
+          }
+
+          static void LogToFile(NSString *format, ...) {
+              va_list args; va_start(args, format);
+              NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+              va_end(args);
+              NSLog(@"[LN] %@", msg);
+              if (!g_logPath) return;
+              NSString *line = [NSString stringWithFormat:@"[LN] %@\n", msg];
+              NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:g_logPath];
+              if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
+              else { [line writeToFile:g_logPath atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+          }
+
+          // === PROCURA O TEXTO E OS COMPONENTES ===
+          UIView *findLabelWithText(UIView *parent, NSString *text) {
+              if ([parent isKindOfClass:[UILabel class]]) {
+                  UILabel *lbl = (UILabel *)parent;
+                  if ([lbl.text containsString:text]) return lbl;
+              }
+              for (UIView *sub in parent.subviews) {
+                  UIView *res = findLabelWithText(sub, text);
+                  if (res) return res;
+              }
+              return nil;
+          }
+
+          // === HOOK NO UIAPPLICATION SENDEVENT ===
+          static void (*orig_app_sendEvent)(id, SEL, UIEvent*);
+          static void my_app_sendEvent(id self, SEL _cmd, UIEvent *event) {
+              if (event.type == UIEventTypeTouches) {
+                  UITouch *touch = [event.allTouches anyObject];
+                  if (touch && touch.phase == UITouchPhaseBegan) {
+                      
+                      // Encontra a janela do iOSGods
+                      UIWindow *godWin = nil;
+                      for (UIWindow *w in [UIApplication sharedApplication].windows) {
+                          if ([NSStringFromClass([w class]) containsString:@"GameGodWindow"] && !w.hidden) {
+                              godWin = w;
+                              break;
+                          }
+                      }
+
+                      if (godWin) {
+                          UIView *label = findLabelWithText(godWin, @"Hole In One");
+                          if (label) {
+                              // Coordenada do toque na Label
+                              CGPoint pt = [touch locationInView:label];
+                              
+                              if (CGRectContainsPoint(CGRectInset(label.bounds, -40, -40), pt)) {
+                                  LogToFile(@"[Interceptor] AutoTouch clicou no Hole In One!");
+                                  
+                                  // Sobe na hierarquia para achar o container do botão (RippleButton ou UITableViewCell)
+                                  UIView *target = label;
+                                  while (target && ![target isKindOfClass:[UITableViewCell class]] && ![NSStringFromClass([target class]) containsString:@"RippleButton"]) {
+                                      target = target.superview;
+                                  }
+                                  if (!target) target = label.superview;
+                                  
+                                  // Cria um Touch físico para o iOSGods
+                                  UITouch *simTouch = [[UITouch alloc] init];
+                                  Ivar phaseIvar = class_getInstanceVariable([UITouch class], "_phase");
+                                  Ivar windowIvar = class_getInstanceVariable([UITouch class], "_window");
+                                  Ivar viewIvar = class_getInstanceVariable([UITouch class], "_view");
+                                  Ivar locIvar = class_getInstanceVariable([UITouch class], "_locationInWindow");
+                                  
+                                  if (phaseIvar) { 
+                                      UITouchPhase p = UITouchPhaseBegan; 
+                                      ptrdiff_t o = ivar_getOffset(phaseIvar); 
+                                      memcpy((char *)(__bridge void *)simTouch + o, &p, sizeof(p)); 
+                                  }
+                                  if (windowIvar) object_setIvar(simTouch, windowIvar, godWin);
+                                  if (viewIvar) object_setIvar(simTouch, viewIvar, target);
+                                  if (locIvar) { 
+                                      ptrdiff_t o = ivar_getOffset(locIvar); 
+                                      CGPoint localPt = [touch locationInView:godWin]; 
+                                      memcpy((char *)(__bridge void *)simTouch + o, &localPt, sizeof(localPt)); 
+                                  }
+                                  
+                                  // Dispara o TouchDown
+                                  [target touchesBegan:[NSSet setWithObject:simTouch] withEvent:event];
+                                  
+                                  // Dispara o TouchUp após 100ms
+                                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                      if (phaseIvar) { 
+                                          UITouchPhase p = UITouchPhaseEnded; 
+                                          ptrdiff_t o = ivar_getOffset(phaseIvar); 
+                                          memcpy((char *)(__bridge void *)simTouch + o, &p, sizeof(p)); 
+                                      }
+                                      [target touchesEnded:[NSSet setWithObject:simTouch] withEvent:event];
+                                      LogToFile(@"[Interceptor] Toque físico enviado para o iOSGods!");
+                                  });
+                                  
+                                  return; // Aborta o evento para o jogo não receber
+                              }
+                          }
+                      }
+                  }
+              }
+              
+              // Se não for no menu do iOSGods, manda para o jogo normalmente
+              orig_app_sendEvent(self, _cmd, event);
+          }
+
+          static void install_hook() {
+              Class appClass = [UIApplication class];
+              Method origMethod = class_getInstanceMethod(appClass, @selector(sendEvent:));
+              if (origMethod) {
+                  orig_app_sendEvent = (void (*)(id, SEL, UIEvent*))method_getImplementation(origMethod);
+                  method_setImplementation(origMethod, (IMP)my_app_sendEvent);
+                  LogToFile(@"[Hook] UIApplication sendEvent hookado com sucesso!");
+              }
+          }
+
+          // === MENU DE LOG ===
+          @interface LunarMenuWindow : UIWindow
+          @property (nonatomic, strong) UIButton* toggle;
+          @property (nonatomic, strong) UIView*   panel;
+          @end
+
+          @implementation LunarMenuWindow
+          - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+              UIView *hitView = [super hitTest:point withEvent:event];
+              if (hitView == self.toggle || [hitView isDescendantOfView:self.panel]) return hitView;
+              if (hitView == self || hitView == self.rootViewController.view) return nil;
+              return hitView;
+          }
+
+          - (instancetype)init {
+              if ((self = [super initWithFrame:UIScreen.mainScreen.bounds])) {
+                  self.windowLevel = UIWindowLevelAlert + 1000;
+                  self.backgroundColor = UIColor.clearColor;
+                  self.rootViewController = [[UIViewController alloc] init];
+                  self.rootViewController.view.backgroundColor = [UIColor clearColor];
+
+                  self.toggle = [UIButton buttonWithType:UIButtonTypeSystem];
+                  self.toggle.frame = CGRectMake(20, 100, 56, 56);
+                  self.toggle.layer.cornerRadius = 28;
+                  self.toggle.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+                  [self.toggle setTitle:@"L" forState:UIControlStateNormal];
+                  [self.toggle setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                  [self.toggle addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+                  [self.rootViewController.view addSubview:self.toggle];
+
+                  self.panel = [[UIView alloc] initWithFrame:CGRectMake(20, 170, 260, 150)];
+                  self.panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.88];
+                  self.panel.layer.cornerRadius = 12;
+                  self.panel.hidden = YES;
+                  [self.rootViewController.view addSubview:self.panel];
+
+                  UILabel* info = [[UILabel alloc] initWithFrame:CGRectMake(15, 15, 230, 120)];
+                  info.text = @"⚡ UIAPPLICATION INTERCEPTOR:\n\nSimulação de toque físico para o iOSGods ativar o Hole In One.";
+                  info.numberOfLines = 0;
+                  info.textColor = UIColor.whiteColor;
+                  info.font = [UIFont systemFontOfSize:12];
+                  [self.panel addSubview:info];
+              }
+              return self;
+          }
+          - (void)togglePanel { self.panel.hidden = !self.panel.hidden; }
+          @end
+
+          __attribute__((constructor))
+          static void on_load() {
+              SetupLogFile();
+              LogToFile(@"loaded");
+              
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  install_hook();
+              });
+
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  static LunarMenuWindow* menu = nil;
+                  menu = [[LunarMenuWindow alloc] init];
+                  menu.hidden = NO;
+                  LogToFile(@"menu ready");
+              });
+          }
+          MAINMM
+
+      - name: Compile dylib (xcrun)
+        run: |
+          set -e
+          xcrun -sdk iphoneos clang++ \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -fblocks \
+            -std=c++17 \
+            -Ivendor -I. \
+            -dynamiclib -o golfcheat.dylib \
+            main.mm \
+            vendor/libdobby.a \
+            -framework Foundation \
+            -framework UIKit \
+            -Wl,-undefined,dynamic_lookup
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: golfbattle-plus-build
+          path: golfbattle-plus-build.dylib
+          retention-days: 30
